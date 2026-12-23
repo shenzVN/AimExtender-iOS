@@ -1,0 +1,206 @@
+import ReplayKit
+import CoreVideo
+import CoreMedia
+import Foundation
+
+/// Ultra-lightweight ReplayKit Broadcast Upload Extension (< 15 MB RAM).
+/// Reads ONLY the calibrated StarMaker table rectangle directly from NV12/BGRA pixel buffers,
+/// detects white aim guidelines, and publishes ~200-byte LiveDetectedAim via App Group IPC.
+final class SampleHandler: RPBroadcastSampleHandler {
+
+    private let gridW = 160
+    private let gridH = 320
+    private var scratchBGRA: [UInt8] = []
+    private var lastProcessTime: CFAbsoluteTime = 0
+    private let minFrameInterval: CFAbsoluteTime = 0.055 // ~18 FPS cap for cool A11 thermals
+
+    private var tableLeft: Float = 0.255
+    private var tableTop: Float = 0.335
+    private var tableRight: Float = 0.745
+    private var tableBottom: Float = 0.765
+    private var lastSettingsReload: CFAbsoluteTime = 0
+
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        scratchBGRA = [UInt8](repeating: 0, count: gridW * gridH * 4)
+        reloadCalibration()
+        LiveAimIPC.writeLiveAim(LiveDetectedAim(isBroadcasting: true, tableAspect: currentAspect(), rays: [], junction: nil))
+    }
+
+    override func broadcastPaused() {}
+    override func broadcastResumed() { reloadCalibration() }
+
+    override func broadcastFinished() {
+        LiveAimIPC.writeLiveAim(LiveDetectedAim(isBroadcasting: false, tableAspect: currentAspect(), rays: [], junction: nil))
+        scratchBGRA.removeAll(keepingCapacity: false)
+    }
+
+    override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
+        guard sampleBufferType == .video else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastProcessTime < minFrameInterval { return }
+        lastProcessTime = now
+
+        if now - lastSettingsReload > 2.0 {
+            reloadCalibration()
+            lastSettingsReload = now
+        }
+
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if scratchBGRA.count != gridW * gridH * 4 {
+            scratchBGRA = [UInt8](repeating: 0, count: gridW * gridH * 4)
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        guard srcW > 64, srcH > 64 else { return }
+
+        let cropX0 = max(0, min(srcW - 2, Int(Float(srcW) * tableLeft)))
+        let cropY0 = max(0, min(srcH - 2, Int(Float(srcH) * tableTop)))
+        let cropX1 = max(cropX0 + 2, min(srcW - 1, Int(Float(srcW) * tableRight)))
+        let cropY1 = max(cropY0 + 2, min(srcH - 1, Int(Float(srcH) * tableBottom)))
+        let cropW = cropX1 - cropX0
+        let cropH = cropY1 - cropY0
+        let aspect = Float(cropW) / Float(max(cropH, 1))
+
+        let format = CVPixelBufferGetPixelFormatType(pixelBuffer)
+        var sampledOK = false
+
+        if format == kCVPixelFormatType_32BGRA {
+            sampledOK = downsampleBGRA(
+                pixelBuffer: pixelBuffer,
+                cropX0: cropX0, cropY0: cropY0, cropW: cropW, cropH: cropH
+            )
+        } else if format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                  format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            sampledOK = downsampleNV12(
+                pixelBuffer: pixelBuffer,
+                fullRange: format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                cropX0: cropX0, cropY0: cropY0, cropW: cropW, cropH: cropH
+            )
+        }
+
+        guard sampledOK else { return }
+
+        let detected = scratchBGRA.withUnsafeBufferPointer { ptr -> LiveDetectedAim in
+            guard let base = ptr.baseAddress else {
+                return LiveDetectedAim(isBroadcasting: true, tableAspect: aspect, rays: [], junction: nil)
+            }
+            return AimLineDetector.detectFromBGRA(
+                base,
+                width: gridW,
+                height: gridH,
+                bytesPerRow: gridW * 4,
+                tableAspect: aspect
+            )
+        }
+
+        LiveAimIPC.writeLiveAim(detected)
+    }
+
+    // MARK: - Zero-Allocation Pixel Sampling
+
+    private func downsampleBGRA(
+        pixelBuffer: CVPixelBuffer,
+        cropX0: Int, cropY0: Int, cropW: Int, cropH: Int
+    ) -> Bool {
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            return false
+        }
+        let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        for gy in 0..<gridH {
+            let sy = cropY0 + (gy * cropH) / gridH
+            let rowPtr = base + sy * stride
+            let dstRow = gy * gridW * 4
+            for gx in 0..<gridW {
+                let sx = cropX0 + (gx * cropW) / gridW
+                let sOff = sx * 4
+                let dOff = dstRow + gx * 4
+                scratchBGRA[dOff] = rowPtr[sOff]
+                scratchBGRA[dOff + 1] = rowPtr[sOff + 1]
+                scratchBGRA[dOff + 2] = rowPtr[sOff + 2]
+                scratchBGRA[dOff + 3] = 255
+            }
+        }
+        return true
+    }
+
+    private func downsampleNV12(
+        pixelBuffer: CVPixelBuffer,
+        fullRange: Bool,
+        cropX0: Int, cropY0: Int, cropW: Int, cropH: Int
+    ) -> Bool {
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)?.assumingMemoryBound(to: UInt8.self),
+              let uvBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 1)?.assumingMemoryBound(to: UInt8.self) else {
+            return false
+        }
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1)
+
+        for gy in 0..<gridH {
+            let sy = cropY0 + (gy * cropH) / gridH
+            let yRow = yBase + sy * yStride
+            let uvRow = uvBase + (sy >> 1) * uvStride
+            let dstRow = gy * gridW * 4
+
+            for gx in 0..<gridW {
+                let sx = cropX0 + (gx * cropW) / gridW
+                let yRaw = Int(yRow[sx])
+                let uvIdx = (sx >> 1) * 2
+                let cb = Int(uvRow[uvIdx]) - 128
+                let cr = Int(uvRow[uvIdx + 1]) - 128
+
+                let yVal = fullRange ? yRaw : max(0, (yRaw - 16) * 298 >> 8)
+                let r = (yVal + ((359 * cr) >> 8)).clampedByte()
+                let g = (yVal - ((88 * cb + 183 * cr) >> 8)).clampedByte()
+                let b = (yVal + ((454 * cb) >> 8)).clampedByte()
+
+                let dOff = dstRow + gx * 4
+                scratchBGRA[dOff] = b
+                scratchBGRA[dOff + 1] = g
+                scratchBGRA[dOff + 2] = r
+                scratchBGRA[dOff + 3] = 255
+            }
+        }
+        return true
+    }
+
+    // MARK: - Calibration Sync
+
+    private struct CalibrationSlice: Decodable {
+        let leftFraction: Float
+        let topFraction: Float
+        let rightFraction: Float
+        let bottomFraction: Float
+    }
+
+    private func reloadCalibration() {
+        guard let data = LiveAimIPC.sharedDefaults.data(forKey: LiveAimIPC.settingsKey),
+              let slice = try? JSONDecoder().decode(CalibrationSlice.self, from: data) else {
+            return
+        }
+        tableLeft = slice.leftFraction.clamped(to: 0.0...0.9)
+        tableTop = slice.topFraction.clamped(to: 0.0...0.9)
+        tableRight = slice.rightFraction.clamped(to: (tableLeft + 0.05)...1.0)
+        tableBottom = slice.bottomFraction.clamped(to: (tableTop + 0.05)...1.0)
+    }
+
+    private func currentAspect() -> Float {
+        let w = max(tableRight - tableLeft, 0.05)
+        let h = max(tableBottom - tableTop, 0.05)
+        // Approximate iPhone X portrait screen aspect (375/812 ≈ 0.4618)
+        return (w * 0.4618) / h
+    }
+}
+
+private extension Int {
+    @inline(__always)
+    func clampedByte() -> UInt8 {
+        if self <= 0 { return 0 }
+        if self >= 255 { return 255 }
+        return UInt8(self)
+    }
+}

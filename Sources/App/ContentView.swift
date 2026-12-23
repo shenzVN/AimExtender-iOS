@@ -1,0 +1,53 @@
+import SwiftUI
+
+public struct ContentView: View {
+    @StateObject private var vm = AimViewModel()
+    @StateObject private var pipManager = LivePiPManager()
+
+    public init() {}
+
+    public var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                PiPHostLayerView(pipManager: pipManager)
+                    .frame(width: 2, height: 2)
+                    .opacity(0.01)
+
+                AimCanvasView(vm: vm)
+                DraggableHandlesView(vm: vm)
+                FloatingMenuView(vm: vm, pipManager: pipManager)
+
+                if let toast = vm.toastMessage {
+                    VStack {
+                        Spacer()
+                        Text(toast)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(Capsule().fill(Color.black.opacity(0.82)))
+                            .padding(.bottom, 34)
+                    }
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                }
+            }
+            .onAppear {
+                vm.canvasSize = geo.size
+                pipManager.bindSettingsProvider { vm.settings }
+            }
+            .onChange(of: geo.size) { newSize in
+                vm.canvasSize = newSize
+            }
+        }
+        .ignoresSafeArea()
+        .statusBar(hidden: true)
+        .sheet(isPresented: $vm.showingPhotoPicker) {
+            PhotoPicker { image in
+                vm.screenshotImage = image
+                vm.backgroundMode = .screenshot
+                vm.showToast("Đã tải ảnh chụp màn hình")
+            }
+        }
+    }
+}

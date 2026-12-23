@@ -1,0 +1,60 @@
+name: AimExtender
+options:
+  bundleIdPrefix: vn.aimextender
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "15.4"
+settings:
+  base:
+    MARKETING_VERSION: "1.9.0"
+    CURRENT_PROJECT_VERSION: "26"
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+targets:
+  AimExtender:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+    info:
+      path: Resources/Info.plist
+    entitlements:
+      path: Resources/AimExtender.entitlements
+    dependencies:
+      - target: AimBroadcastExtension
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.aimextender.ios
+        PRODUCT_NAME: AimExtender
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        AD_HOC_CODE_SIGNING_ALLOWED: YES
+
+  AimBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: BroadcastExtension
+        excludes:
+          - "**/*.plist"
+          - "**/*.entitlements"
+      - path: Sources/Math/Geometry.swift
+      - path: Sources/Shared
+    info:
+      path: BroadcastExtension/Info.plist
+    entitlements:
+      path: BroadcastExtension/AimBroadcastExtension.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: vn.aimextender.ios.broadcast
+        PRODUCT_NAME: AimBroadcastExtension
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        AD_HOC_CODE_SIGNING_ALLOWED: YES
