@@ -18,7 +18,7 @@ public struct ContentView: View {
                     HStack {
                         Spacer()
                         PiPHostLayerView(pipManager: pipManager)
-                            .frame(width: 96, height: 170)
+                            .frame(width: 132, height: 90)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10)
