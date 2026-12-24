@@ -1,21 +1,24 @@
 import ReplayKit
 import CoreVideo
 import CoreMedia
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Foundation
 
-/// Ultra-lightweight ReplayKit Broadcast Upload Extension (< 15 MB RAM).
+/// Ultra-lightweight ReplayKit Broadcast Upload Extension (< 18 MB RAM).
 /// Crops the StarMaker billiard table directly from NV12/BGRA pixel buffers,
-/// detects white aim guidelines, and streams BOTH the live cropped table preview (120x216 BGRA)
-/// and detected aim rays over localhost 127.0.0.1:49152 (works without App Groups on free Apple IDs!).
+/// detects white aim guidelines, encodes a compact ~5 KB JPEG preview,
+/// and streams over BOTH localhost TCP (127.0.0.1:49152) and App Group fallback.
 final class SampleHandler: RPBroadcastSampleHandler {
 
-    private let gridW = 120
-    private let gridH = 216
+    private let gridW = 144
+    private let gridH = 260
     private var scratchBGRA: [UInt8] = []
     private var lastProcessTime: CFAbsoluteTime = 0
-    private let minFrameInterval: CFAbsoluteTime = 0.075 // ~13 FPS (smooth & cool on iPhone X A11)
+    private let minFrameInterval: CFAbsoluteTime = 0.08 // ~12 FPS
 
-    // StarMaker portrait billiard table defaults (also overridden by App Group calibration if available)
+    // StarMaker portrait billiard table defaults (overridden by App Group calibration if available)
     private var tableLeft: Float = 0.255
     private var tableTop: Float = 0.335
     private var tableRight: Float = 0.745
@@ -29,8 +32,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         reloadCalibration()
         sender.connect()
         let hello = LiveDetectedAim(isBroadcasting: true, tableAspect: currentAspect(), previewWidth: 0, previewHeight: 0, rays: [], junction: nil)
-        sender.send(aim: hello, previewBGRA: nil)
-        LiveAimIPC.writeLiveAim(hello)
+        sender.send(aim: hello, previewJPEG: nil)
+        LiveAimIPC.writeLiveAim(hello, previewJPEG: nil)
     }
 
     override func broadcastPaused() {}
@@ -41,8 +44,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func broadcastFinished() {
         let bye = LiveDetectedAim(isBroadcasting: false, tableAspect: currentAspect(), previewWidth: 0, previewHeight: 0, rays: [], junction: nil)
-        sender.send(aim: bye, previewBGRA: nil)
-        LiveAimIPC.writeLiveAim(bye)
+        sender.send(aim: bye, previewJPEG: nil)
+        LiveAimIPC.writeLiveAim(bye, previewJPEG: nil)
         sender.disconnect()
         scratchBGRA.removeAll(keepingCapacity: false)
     }
@@ -113,9 +116,40 @@ final class SampleHandler: RPBroadcastSampleHandler {
         detected.previewWidth = gridW
         detected.previewHeight = gridH
 
-        let previewData = Data(scratchBGRA)
-        sender.send(aim: detected, previewBGRA: previewData)
-        LiveAimIPC.writeLiveAim(detected)
+        let jpegData = encodePreviewJPEG()
+        sender.send(aim: detected, previewJPEG: jpegData)
+        LiveAimIPC.writeLiveAim(detected, previewJPEG: jpegData)
+    }
+
+    // MARK: - Compact JPEG Encoding (~4-7 KB)
+
+    private func encodePreviewJPEG() -> Data? {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        let rawData = Data(scratchBGRA)
+        guard let provider = CGDataProvider(data: rawData as CFData),
+              let cgImage = CGImage(
+                width: gridW,
+                height: gridH,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: gridW * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else { return nil }
+
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.58]
+        CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     // MARK: - Zero-Allocation Pixel Sampling
