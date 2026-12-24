@@ -10,8 +10,7 @@ public struct ContentView: View {
         GeometryReader { geo in
             ZStack {
                 PiPHostLayerView(pipManager: pipManager)
-                    .frame(width: 2, height: 2)
-                    .opacity(0.01)
+                    .frame(width: 180, height: 320)
 
                 AimCanvasView(vm: vm)
                 DraggableHandlesView(vm: vm)
@@ -35,6 +34,9 @@ public struct ContentView: View {
             .onAppear {
                 vm.canvasSize = geo.size
                 pipManager.bindSettingsProvider { vm.settings }
+                pipManager.onStatusMessage = { msg in
+                    vm.showToast(msg)
+                }
             }
             .onChange(of: geo.size) { newSize in
                 vm.canvasSize = newSize

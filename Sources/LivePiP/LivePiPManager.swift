@@ -15,17 +15,19 @@ public final class LivePiPManager: NSObject, ObservableObject {
     @Published public private(set) var isPiPPossible: Bool = false
     @Published public private(set) var isReceivingBroadcast: Bool = false
     @Published public private(set) var detectedRayCount: Int = 0
+    @Published public var onStatusMessage: ((String) -> Void)?
 
     private let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
+    private var pipPossibleObservation: NSKeyValueObservation?
     private var renderTimer: Timer?
     private var pixelBufferPool: CVPixelBufferPool?
+    private var timebase: CMTimebase?
 
     private let frameW = 360
     private let frameH = 640
     private var latestAim = LiveDetectedAim(isBroadcasting: false)
     private var settingsProvider: (() -> AimPersistedSettings)?
-    private var frameCounter: Int64 = 0
 
     private let segmentColors: [CGColor] = [
         UIColor(red: 1.0, green: 226/255, blue: 91/255, alpha: 1).cgColor,
@@ -39,17 +41,34 @@ public final class LivePiPManager: NSObject, ObservableObject {
     public override init() {
         super.init()
         setupAudioSession()
+        setupTimebase()
         setupPixelBufferPool()
         setupPiPController()
         registerDarwinObserver()
     }
 
     deinit {
+        pipPossibleObservation?.invalidate()
         renderTimer?.invalidate()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque()
         )
+    }
+
+    private func setupTimebase() {
+        var tb: CMTimebase?
+        let status = CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &tb
+        )
+        if status == noErr, let tb = tb {
+            CMTimebaseSetTime(tb, time: CMTime.zero)
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+            self.timebase = tb
+        }
     }
 
     public func bindSettingsProvider(_ provider: @escaping () -> AimPersistedSettings) {
@@ -62,18 +81,42 @@ public final class LivePiPManager: NSObject, ObservableObject {
             displayLayer.videoGravity = .resizeAspect
             displayLayer.frame = hostView.bounds
             hostView.layer.addSublayer(displayLayer)
+            // Warm up PiP layer immediately so isPictureInPicturePossible becomes true before user taps BẬT PiP
+            enqueueFrame()
+            startHeartbeatTimer()
         } else {
             displayLayer.frame = hostView.bounds
         }
     }
 
     public func startPiP() {
-        guard let pip = pipController else { return }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            onStatusMessage?("Thiết bị không hỗ trợ PiP")
+            return
+        }
+        guard let pip = pipController else {
+            onStatusMessage?("Chưa khởi tạo được PiP Controller")
+            return
+        }
         setupAudioSession()
         enqueueFrame()
         startHeartbeatTimer()
-        if !pip.isPictureInPictureActive {
+
+        if pip.isPictureInPictureActive { return }
+
+        if pip.isPictureInPicturePossible {
             pip.startPictureInPicture()
+        } else {
+            onStatusMessage?("Đang khởi động PiP...")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self = self, let pip = self.pipController else { return }
+                self.enqueueFrame()
+                if pip.isPictureInPicturePossible {
+                    pip.startPictureInPicture()
+                } else {
+                    self.onStatusMessage?("PiP chưa sẵn sàng (hãy kiểm tra Cài đặt → Cài đặt chung → Hình trong hình)")
+                }
+            }
         }
     }
 
@@ -91,7 +134,7 @@ public final class LivePiPManager: NSObject, ObservableObject {
 
     private func setupAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+        try? session.setCategory(.playback, mode: .moviePlayback)
         try? session.setActive(true)
     }
 
@@ -108,7 +151,11 @@ public final class LivePiPManager: NSObject, ObservableObject {
         controller.delegate = self
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         self.pipController = controller
-        self.isPiPPossible = true
+        self.pipPossibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] ctrl, _ in
+            DispatchQueue.main.async {
+                self?.isPiPPossible = ctrl.isPictureInPicturePossible
+            }
+        }
     }
 
     private func setupPixelBufferPool() {
@@ -198,10 +245,15 @@ public final class LivePiPManager: NSObject, ObservableObject {
         CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc)
         guard let fmt = formatDesc else { return }
 
-        frameCounter += 1
+        let pts: CMTime
+        if let tb = timebase {
+            pts = CMTimebaseGetTime(tb)
+        } else {
+            pts = CMClockGetTime(CMClockGetHostTimeClock())
+        }
         var timing = CMSampleTimingInfo(
             duration: CMTime(value: 1, timescale: 20),
-            presentationTimeStamp: CMTime(value: frameCounter, timescale: 20),
+            presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
         var sampleBuffer: CMSampleBuffer?
@@ -395,6 +447,13 @@ extension LivePiPManager: AVPictureInPictureControllerDelegate, AVPictureInPictu
         DispatchQueue.main.async { self.isPiPActive = false }
     }
 
+    public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        DispatchQueue.main.async {
+            self.isPiPActive = false
+            self.onStatusMessage?("Lỗi PiP: \(error.localizedDescription)")
+        }
+    }
+
     public func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
 
     public func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
@@ -412,13 +471,13 @@ extension LivePiPManager: AVPictureInPictureControllerDelegate, AVPictureInPictu
     }
 }
 
-/// Invisible 1x1 host view required by AVSampleBufferDisplayLayer to start PiP.
+/// Full-size background host view required by iOS 15/16 AVSampleBufferDisplayLayer to activate PiP.
 public struct PiPHostLayerView: UIViewRepresentable {
     let pipManager: LivePiPManager
 
     public func makeUIView(context: Context) -> UIView {
-        let view = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
-        view.backgroundColor = .clear
+        let view = UIView(frame: CGRect(x: 0, y: 0, width: 180, height: 320))
+        view.backgroundColor = .black
         view.isUserInteractionEnabled = false
         pipManager.attachDisplayLayer(to: view)
         return view

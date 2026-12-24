@@ -18,8 +18,6 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: Sources
-    info:
-      path: Resources/Info.plist
     entitlements:
       path: Resources/AimExtender.entitlements
     dependencies:
@@ -27,6 +25,7 @@ targets:
         embed: true
     settings:
       base:
+        INFOPLIST_FILE: Resources/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: vn.aimextender.ios
         PRODUCT_NAME: AimExtender
         CODE_SIGNING_ALLOWED: NO
@@ -45,12 +44,11 @@ targets:
           - "**/*.entitlements"
       - path: Sources/Math/Geometry.swift
       - path: Sources/Shared
-    info:
-      path: BroadcastExtension/Info.plist
     entitlements:
       path: BroadcastExtension/AimBroadcastExtension.entitlements
     settings:
       base:
+        INFOPLIST_FILE: BroadcastExtension/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: vn.aimextender.ios.broadcast
         PRODUCT_NAME: AimBroadcastExtension
         APPLICATION_EXTENSION_API_ONLY: YES
