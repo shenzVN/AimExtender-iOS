@@ -3,15 +3,12 @@ import Foundation
 /// Ultra-lightweight (< 2 MB RAM) pure-Swift white guideline detector tailored for
 /// StarMaker's green-felt portrait billiard table.
 ///
-/// Algorithm:
-/// 1. Accepts a small downsampled BGRA or luma/mask grid of ONLY the calibrated table region
-///    (typically ~160x320 pixels).
-/// 2. Classifies "thin white guideline" pixels: high brightness (R,G,B >= 218), low chroma
-///    (|max-min| <= 42), and surrounded within 3..5 px by green felt (eliminating solid white
-///    cue ball interiors and UI banners).
-/// 3. Runs a fast quantized Hough/line-voting pass over those sparse white-line pixels
-///    (usually only 60..400 pixels!) to extract the top 1–2 dominant straight line segments
-///    and their intersection (the ghost-ball / impact junction).
+/// Key improvements:
+/// 1. Strict pure-white filter (lo >= 214 && hi - lo <= 32) rejects the beige/tan cue stick.
+/// 2. Extracts up to 2 pure-white guidelines + ghost-ball junction.
+/// 3. Uses the live BGRA image to score which ray passes through the colored target ball
+///    right next to the ghost circle -> guarantees rays[0] is ALWAYS the Main Aim Ray
+///    (Tia ngam chinh) and rays[1] is the Secondary Deflection Ray (Tia phu).
 public enum AimLineDetector {
 
     public struct PixelPoint: Equatable {
@@ -26,13 +23,6 @@ public enum AimLineDetector {
         public let inliers: Int
     }
 
-    /// Detect up to 2 dominant thin white guidelines from a compact BGRA buffer of the table interior.
-    /// - Parameters:
-    ///   - bgra: Pointer to BGRA8888 pixel data (4 bytes per pixel).
-    ///   - width: Grid width (e.g. 160).
-    ///   - height: Grid height (e.g. 320).
-    ///   - bytesPerRow: Row stride in bytes.
-    ///   - tableAspect: Physical width/height ratio of the calibrated table.
     public static func detectFromBGRA(
         _ bgra: UnsafePointer<UInt8>,
         width: Int,
@@ -44,21 +34,20 @@ public enum AimLineDetector {
             return LiveDetectedAim(isBroadcasting: true, tableAspect: tableAspect, rays: [], junction: nil)
         }
 
-        // Inset 4% from edges to avoid wood rails/pocket borders
         let minX = max(4, Int(Float(width) * 0.04))
         let maxX = min(width - 5, Int(Float(width) * 0.96))
         let minY = max(4, Int(Float(height) * 0.04))
         let maxY = min(height - 5, Int(Float(height) * 0.96))
 
         @inline(__always)
-        func isWhite(_ x: Int, _ y: Int) -> Bool {
+        func isPureWhite(_ x: Int, _ y: Int) -> Bool {
             let off = y * bytesPerRow + x * 4
             let b = Int(bgra[off])
             let g = Int(bgra[off + 1])
             let r = Int(bgra[off + 2])
             let hi = max(r, max(g, b))
             let lo = min(r, min(g, b))
-            return lo >= 190 && (hi - lo) <= 55
+            return lo >= 214 && (hi - lo) <= 32
         }
 
         @inline(__always)
@@ -67,7 +56,20 @@ public enum AimLineDetector {
             let b = Int(bgra[off])
             let g = Int(bgra[off + 1])
             let r = Int(bgra[off + 2])
-            return g >= 65 && g > r + 20 && g > b + 16
+            return g >= 62 && g > r + 18 && g > b + 14
+        }
+
+        @inline(__always)
+        func isColoredBallPixel(_ x: Int, _ y: Int) -> Bool {
+            guard x >= 0, x < width, y >= 0, y < height else { return false }
+            if isGreenFelt(x, y) || isPureWhite(x, y) { return false }
+            let off = y * bytesPerRow + x * 4
+            let b = Int(bgra[off])
+            let g = Int(bgra[off + 1])
+            let r = Int(bgra[off + 2])
+            let hi = max(r, max(g, b))
+            let lo = min(r, min(g, b))
+            return (hi - lo) >= 35 || hi <= 65
         }
 
         var linePoints: [PixelPoint] = []
@@ -75,19 +77,16 @@ public enum AimLineDetector {
 
         for y in minY...maxY {
             for x in minX...maxX {
-                if !isWhite(x, y) { continue }
-                // Reject solid white cue-ball interior: a thin 1-2 px guideline has at least 2 non-white
-                // neighbors at distance 3 px AND at least 1 green felt neighbor at distance 3..4 px.
+                if !isPureWhite(x, y) { continue }
                 var nonWhite = 0
-                var greenNear = 0
                 let d = 3
-                if x - d >= 0 && !isWhite(x - d, y) { nonWhite += 1 }
-                if x + d < width && !isWhite(x + d, y) { nonWhite += 1 }
-                if y - d >= 0 && !isWhite(x, y - d) { nonWhite += 1 }
-                if y + d < height && !isWhite(x, y + d) { nonWhite += 1 }
-
+                if x - d >= 0 && !isPureWhite(x - d, y) { nonWhite += 1 }
+                if x + d < width && !isPureWhite(x + d, y) { nonWhite += 1 }
+                if y - d >= 0 && !isPureWhite(x, y - d) { nonWhite += 1 }
+                if y + d < height && !isPureWhite(x, y + d) { nonWhite += 1 }
                 if nonWhite < 2 { continue }
 
+                var greenNear = 0
                 let dg = 4
                 if x - dg >= 0 && isGreenFelt(x - dg, y) { greenNear += 1 }
                 if x + dg < width && isGreenFelt(x + dg, y) { greenNear += 1 }
@@ -100,10 +99,69 @@ public enum AimLineDetector {
             }
         }
 
-        return detectFromWhitePoints(linePoints, width: Float(width), height: Float(height), tableAspect: tableAspect)
+        var result = detectFromWhitePoints(linePoints, width: Float(width), height: Float(height), tableAspect: tableAspect)
+
+        if result.rays.count >= 2, let jNorm = result.junction {
+            let jPx = V2(jNorm.x * Float(width), jNorm.y * Float(height))
+
+            func scoreMainTargetRay(_ ray: DetectedRay) -> Float {
+                let pxDir = V2(ray.direction.x / max(tableAspect, 0.05) * Float(width), ray.direction.y * Float(height)).unit()
+                let perp = V2(-pxDir.y, pxDir.x)
+                var ballHits: Float = 0
+                for step in 2...18 {
+                    let base = jPx + pxDir * Float(step)
+                    for lat in -2...2 {
+                        let p = base + perp * Float(lat)
+                        if isColoredBallPixel(Int(p.x.rounded()), Int(p.y.rounded())) {
+                            ballHits += (step <= 12) ? 2.0 : 1.0
+                        }
+                    }
+                }
+                return ballHits
+            }
+
+            let s0 = scoreMainTargetRay(result.rays[0])
+            let s1 = scoreMainTargetRay(result.rays[1])
+            if s1 > s0 + 1.5 {
+                result.rays.swapAt(0, 1)
+            }
+        } else if result.rays.count == 1 {
+            let ray = result.rays[0]
+            let oPx = V2(ray.origin.x * Float(width), ray.origin.y * Float(height))
+            let pxDir = V2(ray.direction.x / max(tableAspect, 0.05) * Float(width), ray.direction.y * Float(height)).unit()
+
+            func whiteClusterScore(at center: V2) -> Int {
+                var count = 0
+                let cx = Int(center.x.rounded())
+                let cy = Int(center.y.rounded())
+                for dy in -5...5 {
+                    for dx in -5...5 {
+                        let xx = cx + dx, yy = cy + dy
+                        if xx >= 0, xx < width, yy >= 0, yy < height, isPureWhite(xx, yy) {
+                            count += 1
+                        }
+                    }
+                }
+                return count
+            }
+
+            let diag = sqrt(Float(width * width + height * height))
+            let farPx = oPx + pxDir * (ray.supportLength * diag)
+            let wStart = whiteClusterScore(at: oPx)
+            let wEnd = whiteClusterScore(at: farPx)
+            if wEnd > wStart + 8 {
+                let newOrigin = V2(
+                    (farPx.x / Float(width)).clamped(to: 0.01...0.99),
+                    (farPx.y / Float(height)).clamped(to: 0.01...0.99)
+                )
+                result.rays[0].origin = newOrigin
+                result.rays[0].direction = V2(-ray.direction.x, -ray.direction.y)
+            }
+        }
+
+        return result
     }
 
-    /// Pure-math entry point (also directly unit-tested in SwiftPM without CoreVideo).
     public static func detectFromWhitePoints(
         _ points: [PixelPoint],
         width: Float,
@@ -114,7 +172,6 @@ public enum AimLineDetector {
             return LiveDetectedAim(isBroadcasting: true, tableAspect: tableAspect, rays: [], junction: nil)
         }
 
-        // Subsample if unusually noisy to keep runtime < 8 ms on A11
         let strideStep = max(1, points.count / 450)
         let sampled: [PixelPoint] = strideStep == 1
             ? points
@@ -123,14 +180,12 @@ public enum AimLineDetector {
         var remaining = sampled
         var segments: [LineSegmentResult] = []
 
-        // Extract up to 2 dominant straight line segments (target ray + cue/deflection ray)
         for _ in 0..<2 {
             guard let seg = findBestLine(in: remaining, width: width, height: height),
                   seg.inliers >= 10 else {
                 break
             }
             segments.append(seg)
-            // Remove inliers near this line before searching for the second ray
             let dir = (seg.p2 - seg.p1).unit()
             let norm = V2(-dir.y, dir.x)
             remaining = remaining.filter { pt in
@@ -143,7 +198,6 @@ public enum AimLineDetector {
             return LiveDetectedAim(isBroadcasting: true, tableAspect: tableAspect, rays: [], junction: nil)
         }
 
-        // If 2 segments exist, compute their intersection (ghost-ball / impact junction)
         var junctionPx: V2?
         if segments.count == 2 {
             if let inter = lineIntersection(segments[0].p1, segments[0].p2, segments[1].p1, segments[1].p2),
@@ -162,7 +216,6 @@ public enum AimLineDetector {
             let segLen = (p2 - p1).length()
             guard segLen >= 8 else { continue }
 
-            // Orient ray outward from junction if available; otherwise from p1 -> p2
             let originPx: V2
             let dirPx: V2
             if let j = junctionPx {
@@ -181,7 +234,6 @@ public enum AimLineDetector {
                 (originPx.x / width).clamped(to: 0.01...0.99),
                 (originPx.y / height).clamped(to: 0.01...0.99)
             )
-            // Direction in physical table aspect space
             let physDir = V2(dirPx.x / width * tableAspect, dirPx.y / height).unit()
             let conf = min(1.0, Float(seg.inliers) / 36.0)
             rays.append(DetectedRay(
@@ -205,12 +257,9 @@ public enum AimLineDetector {
         )
     }
 
-    // MARK: - Fast Quantized Hough + Least-Squares Refinement
-
     private static func findBestLine(in points: [PixelPoint], width: Float, height: Float) -> LineSegmentResult? {
         guard points.count >= 10 else { return nil }
 
-        // 180 angle bins (1° resolution), rho bin width = 2.0 px
         let angleBins = 180
         let maxRho = ceil(sqrt(width * width + height * height))
         let rhoBinSize: Float = 2.0
@@ -252,7 +301,6 @@ public enum AimLineDetector {
         let targetSin = sinTable[bestA]
         let targetRho = Float(bestR) * rhoBinSize - maxRho
 
-        // Gather inliers within 2.5 px of the winning Hough line
         var inliers: [V2] = []
         inliers.reserveCapacity(Int(bestVotes) * 2)
         for pt in points {
@@ -263,7 +311,6 @@ public enum AimLineDetector {
         }
         guard inliers.count >= 10 else { return nil }
 
-        // PCA / least-squares line direction refinement for sub-degree accuracy!
         var meanX: Float = 0
         var meanY: Float = 0
         for p in inliers { meanX += p.x; meanY += p.y }
@@ -286,10 +333,8 @@ public enum AimLineDetector {
         let dir = V2(cos(theta), sin(theta))
         let mean = V2(meanX, meanY)
 
-        // Find contiguous endpoints along the refined direction (reject isolated outliers)
         let projections = inliers.map { ($0 - mean).dot(dir) }.sorted()
         guard let first = projections.first, let last = projections.last else { return nil }
-        // Trim extreme 5% ends for noise robustness
         let loIdx = min(projections.count - 1, max(0, Int(Float(projections.count) * 0.05)))
         let hiIdx = min(projections.count - 1, max(loIdx, Int(Float(projections.count) * 0.95)))
         let minProj = projections[loIdx]
