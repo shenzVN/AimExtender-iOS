@@ -64,8 +64,8 @@ public final class LivePiPManager: NSObject, ObservableObject {
         setupAudioSession()
         setupPixelBufferPool()
         registerDarwinObserver()
-        localReceiver.onFrameReceived = { [weak self] aim, bgraData in
-            self?.handleIncomingLiveFrame(aim: aim, bgraData: bgraData)
+        localReceiver.onFrameReceived = { [weak self] aim, jpegData in
+            self?.handleIncomingLiveFrame(aim: aim, jpegData: jpegData)
         }
         localReceiver.start()
     }
@@ -80,34 +80,14 @@ public final class LivePiPManager: NSObject, ObservableObject {
         )
     }
 
-    private func handleIncomingLiveFrame(aim: LiveDetectedAim, bgraData: Data?) {
+    private func handleIncomingLiveFrame(aim: LiveDetectedAim, jpegData: Data?) {
         latestAim = aim
         isReceivingBroadcast = aim.isBroadcasting
         detectedRayCount = aim.rays.count
-        if let data = bgraData, aim.previewWidth > 0, aim.previewHeight > 0,
-           data.count == aim.previewWidth * aim.previewHeight * 4 {
-            latestPreviewImage = makeCGImage(fromBGRA: data, width: aim.previewWidth, height: aim.previewHeight)
+        if let data = jpegData, let uiImg = UIImage(data: data), let cg = uiImg.cgImage {
+            latestPreviewImage = cg
         }
         enqueueFrame()
-    }
-
-    private func makeCGImage(fromBGRA data: Data, width: Int, height: Int) -> CGImage? {
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: true,
-            intent: .defaultIntent
-        )
     }
 
     public func bindSettingsProvider(_ provider: @escaping () -> AimPersistedSettings) {
@@ -267,16 +247,19 @@ public final class LivePiPManager: NSObject, ObservableObject {
     }
 
     private func refreshFromIPCAndRender() {
-        // Prefer recent localhost socket frame; fall back to App Group file if present
+        localReceiver.ensureRunning()
         let socketFresh = (Date().timeIntervalSince1970 - latestAim.timestamp) < 2.5
         if socketFresh && latestAim.isBroadcasting {
             isReceivingBroadcast = true
             detectedRayCount = latestAim.rays.count
-        } else if let live = LiveAimIPC.readLiveAim(),
-                  (Date().timeIntervalSince1970 - live.timestamp) < 3.0 {
-            latestAim = live
-            isReceivingBroadcast = live.isBroadcasting
-            detectedRayCount = live.rays.count
+        } else if let pair = LiveAimIPC.readLiveAim(),
+                  (Date().timeIntervalSince1970 - pair.aim.timestamp) < 3.0 {
+            latestAim = pair.aim
+            isReceivingBroadcast = pair.aim.isBroadcasting
+            detectedRayCount = pair.aim.rays.count
+            if let imgData = pair.previewJPEG, let uiImg = UIImage(data: imgData), let cg = uiImg.cgImage {
+                latestPreviewImage = cg
+            }
         } else {
             isReceivingBroadcast = false
             detectedRayCount = 0
@@ -472,8 +455,8 @@ public final class LivePiPManager: NSObject, ObservableObject {
         ctx.fillEllipse(in: CGRect(x: 18, y: 14, width: 12, height: 12))
 
         let statusText = isFresh
-            ? "LIVE PiP • \(latestAim.rays.count) TIA • \(settings.maxBounces) BĂNG"
-            : (isReceivingBroadcast ? "LIVE PiP • ĐANG CHỜ TIA..." : "CHƯA BẬT PHÁT MÀN HÌNH")
+            ? "LIVE • \(latestAim.rays.count) TIA • \(settings.maxBounces) BĂNG"
+            : (isReceivingBroadcast ? "ĐÃ KẾT NỐI • CHỜ TIA..." : "BẤM NÚT PHÁT (●) TRƯỚC")
         drawLabel(ctx: ctx, text: statusText, x: 38, y: 11)
     }
 
@@ -575,8 +558,8 @@ public struct BroadcastPickerButton: UIViewRepresentable {
     public func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
         let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 30))
         picker.showsMicrophoneButton = false
-        if let bundleID = Bundle.main.bundleIdentifier {
-            picker.preferredExtension = "\(bundleID).broadcast"
+        if let extID = LiveAimIPC.broadcastExtensionBundleID() {
+            picker.preferredExtension = extID
         }
         for subview in picker.subviews {
             if let btn = subview as? UIButton {
