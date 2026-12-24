@@ -9,11 +9,27 @@ public struct ContentView: View {
     public var body: some View {
         GeometryReader { geo in
             ZStack {
-                PiPHostLayerView(pipManager: pipManager)
-                    .frame(width: 180, height: 320)
-
                 AimCanvasView(vm: vm)
                 DraggableHandlesView(vm: vm)
+
+                // Visible compact PiP video preview in bottom-right corner so iOS 16 marks PiP eligible
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        PiPHostLayerView(pipManager: pipManager)
+                            .frame(width: 96, height: 170)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(pipManager.isPiPPossible ? Color.green.opacity(0.7) : Color.white.opacity(0.25), lineWidth: 1)
+                            )
+                            .padding(.trailing, 10)
+                            .padding(.bottom, 26)
+                            .allowsHitTesting(false)
+                    }
+                }
+
                 FloatingMenuView(vm: vm, pipManager: pipManager)
 
                 if let toast = vm.toastMessage {
