@@ -58,7 +58,7 @@ public enum AimLineDetector {
             let r = Int(bgra[off + 2])
             let hi = max(r, max(g, b))
             let lo = min(r, min(g, b))
-            return lo >= 210 && (hi - lo) <= 45
+            return lo >= 190 && (hi - lo) <= 55
         }
 
         @inline(__always)
@@ -67,7 +67,7 @@ public enum AimLineDetector {
             let b = Int(bgra[off])
             let g = Int(bgra[off + 1])
             let r = Int(bgra[off + 2])
-            return g >= 70 && g > r + 24 && g > b + 20
+            return g >= 65 && g > r + 20 && g > b + 16
         }
 
         var linePoints: [PixelPoint] = []
@@ -76,16 +76,25 @@ public enum AimLineDetector {
         for y in minY...maxY {
             for x in minX...maxX {
                 if !isWhite(x, y) { continue }
-                // Check thinness: at least 2 of 4 cardinal neighbors at distance 3..4 px are green felt.
-                // This rejects the solid interior of the white cue ball and numbered stripes.
-                var greenNeighbors = 0
-                let d = 4
-                if x - d >= 0 && isGreenFelt(x - d, y) { greenNeighbors += 1 }
-                if x + d < width && isGreenFelt(x + d, y) { greenNeighbors += 1 }
-                if y - d >= 0 && isGreenFelt(x, y - d) { greenNeighbors += 1 }
-                if y + d < height && isGreenFelt(x, y + d) { greenNeighbors += 1 }
+                // Reject solid white cue-ball interior: a thin 1-2 px guideline has at least 2 non-white
+                // neighbors at distance 3 px AND at least 1 green felt neighbor at distance 3..4 px.
+                var nonWhite = 0
+                var greenNear = 0
+                let d = 3
+                if x - d >= 0 && !isWhite(x - d, y) { nonWhite += 1 }
+                if x + d < width && !isWhite(x + d, y) { nonWhite += 1 }
+                if y - d >= 0 && !isWhite(x, y - d) { nonWhite += 1 }
+                if y + d < height && !isWhite(x, y + d) { nonWhite += 1 }
 
-                if greenNeighbors >= 2 {
+                if nonWhite < 2 { continue }
+
+                let dg = 4
+                if x - dg >= 0 && isGreenFelt(x - dg, y) { greenNear += 1 }
+                if x + dg < width && isGreenFelt(x + dg, y) { greenNear += 1 }
+                if y - dg >= 0 && isGreenFelt(x, y - dg) { greenNear += 1 }
+                if y + dg < height && isGreenFelt(x, y + dg) { greenNear += 1 }
+
+                if greenNear >= 1 {
                     linePoints.append(PixelPoint(Float(x), Float(y)))
                 }
             }

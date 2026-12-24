@@ -4,33 +4,46 @@ import CoreMedia
 import Foundation
 
 /// Ultra-lightweight ReplayKit Broadcast Upload Extension (< 15 MB RAM).
-/// Reads ONLY the calibrated StarMaker table rectangle directly from NV12/BGRA pixel buffers,
-/// detects white aim guidelines, and publishes ~200-byte LiveDetectedAim via App Group IPC.
+/// Crops the StarMaker billiard table directly from NV12/BGRA pixel buffers,
+/// detects white aim guidelines, and streams BOTH the live cropped table preview (120x216 BGRA)
+/// and detected aim rays over localhost 127.0.0.1:49152 (works without App Groups on free Apple IDs!).
 final class SampleHandler: RPBroadcastSampleHandler {
 
-    private let gridW = 160
-    private let gridH = 320
+    private let gridW = 120
+    private let gridH = 216
     private var scratchBGRA: [UInt8] = []
     private var lastProcessTime: CFAbsoluteTime = 0
-    private let minFrameInterval: CFAbsoluteTime = 0.055 // ~18 FPS cap for cool A11 thermals
+    private let minFrameInterval: CFAbsoluteTime = 0.075 // ~13 FPS (smooth & cool on iPhone X A11)
 
+    // StarMaker portrait billiard table defaults (also overridden by App Group calibration if available)
     private var tableLeft: Float = 0.255
     private var tableTop: Float = 0.335
     private var tableRight: Float = 0.745
     private var tableBottom: Float = 0.765
     private var lastSettingsReload: CFAbsoluteTime = 0
 
+    private let sender = LocalFrameSender()
+
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         scratchBGRA = [UInt8](repeating: 0, count: gridW * gridH * 4)
         reloadCalibration()
-        LiveAimIPC.writeLiveAim(LiveDetectedAim(isBroadcasting: true, tableAspect: currentAspect(), rays: [], junction: nil))
+        sender.connect()
+        let hello = LiveDetectedAim(isBroadcasting: true, tableAspect: currentAspect(), previewWidth: 0, previewHeight: 0, rays: [], junction: nil)
+        sender.send(aim: hello, previewBGRA: nil)
+        LiveAimIPC.writeLiveAim(hello)
     }
 
     override func broadcastPaused() {}
-    override func broadcastResumed() { reloadCalibration() }
+    override func broadcastResumed() {
+        reloadCalibration()
+        sender.connect()
+    }
 
     override func broadcastFinished() {
-        LiveAimIPC.writeLiveAim(LiveDetectedAim(isBroadcasting: false, tableAspect: currentAspect(), rays: [], junction: nil))
+        let bye = LiveDetectedAim(isBroadcasting: false, tableAspect: currentAspect(), previewWidth: 0, previewHeight: 0, rays: [], junction: nil)
+        sender.send(aim: bye, previewBGRA: nil)
+        LiveAimIPC.writeLiveAim(bye)
+        sender.disconnect()
         scratchBGRA.removeAll(keepingCapacity: false)
     }
 
@@ -85,7 +98,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         guard sampledOK else { return }
 
-        let detected = scratchBGRA.withUnsafeBufferPointer { ptr -> LiveDetectedAim in
+        var detected = scratchBGRA.withUnsafeBufferPointer { ptr -> LiveDetectedAim in
             guard let base = ptr.baseAddress else {
                 return LiveDetectedAim(isBroadcasting: true, tableAspect: aspect, rays: [], junction: nil)
             }
@@ -97,7 +110,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 tableAspect: aspect
             )
         }
+        detected.previewWidth = gridW
+        detected.previewHeight = gridH
 
+        let previewData = Data(scratchBGRA)
+        sender.send(aim: detected, previewBGRA: previewData)
         LiveAimIPC.writeLiveAim(detected)
     }
 
@@ -191,7 +208,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func currentAspect() -> Float {
         let w = max(tableRight - tableLeft, 0.05)
         let h = max(tableBottom - tableTop, 0.05)
-        // Approximate iPhone X portrait screen aspect (375/812 ≈ 0.4618)
         return (w * 0.4618) / h
     }
 }

@@ -46,7 +46,9 @@ public final class LivePiPManager: NSObject, ObservableObject {
     private let frameW = 360
     private let frameH = 640
     private var latestAim = LiveDetectedAim(isBroadcasting: false)
+    private var latestPreviewImage: CGImage?
     private var settingsProvider: (() -> AimPersistedSettings)?
+    private let localReceiver = LocalFrameReceiver()
 
     private let segmentColors: [CGColor] = [
         UIColor(red: 1.0, green: 226/255, blue: 91/255, alpha: 1).cgColor,
@@ -62,14 +64,49 @@ public final class LivePiPManager: NSObject, ObservableObject {
         setupAudioSession()
         setupPixelBufferPool()
         registerDarwinObserver()
+        localReceiver.onFrameReceived = { [weak self] aim, bgraData in
+            self?.handleIncomingLiveFrame(aim: aim, bgraData: bgraData)
+        }
+        localReceiver.start()
     }
 
     deinit {
+        localReceiver.stop()
         pipPossibleObservation?.invalidate()
         renderTimer?.invalidate()
         CFNotificationCenterRemoveEveryObserver(
             CFNotificationCenterGetDarwinNotifyCenter(),
             Unmanaged.passUnretained(self).toOpaque()
+        )
+    }
+
+    private func handleIncomingLiveFrame(aim: LiveDetectedAim, bgraData: Data?) {
+        latestAim = aim
+        isReceivingBroadcast = aim.isBroadcasting
+        detectedRayCount = aim.rays.count
+        if let data = bgraData, aim.previewWidth > 0, aim.previewHeight > 0,
+           data.count == aim.previewWidth * aim.previewHeight * 4 {
+            latestPreviewImage = makeCGImage(fromBGRA: data, width: aim.previewWidth, height: aim.previewHeight)
+        }
+        enqueueFrame()
+    }
+
+    private func makeCGImage(fromBGRA data: Data, width: Int, height: Int) -> CGImage? {
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
         )
     }
 
@@ -230,11 +267,16 @@ public final class LivePiPManager: NSObject, ObservableObject {
     }
 
     private func refreshFromIPCAndRender() {
-        if let live = LiveAimIPC.readLiveAim() {
-            let fresh = (Date().timeIntervalSince1970 - live.timestamp) < 3.0
+        // Prefer recent localhost socket frame; fall back to App Group file if present
+        let socketFresh = (Date().timeIntervalSince1970 - latestAim.timestamp) < 2.5
+        if socketFresh && latestAim.isBroadcasting {
+            isReceivingBroadcast = true
+            detectedRayCount = latestAim.rays.count
+        } else if let live = LiveAimIPC.readLiveAim(),
+                  (Date().timeIntervalSince1970 - live.timestamp) < 3.0 {
             latestAim = live
-            isReceivingBroadcast = live.isBroadcasting && fresh
-            detectedRayCount = fresh ? live.rays.count : 0
+            isReceivingBroadcast = live.isBroadcasting
+            detectedRayCount = live.rays.count
         } else {
             isReceivingBroadcast = false
             detectedRayCount = 0
@@ -344,24 +386,35 @@ public final class LivePiPManager: NSObject, ObservableObject {
         ctx.fill(outerRect)
 
         let tableRect = CGRect(x: tx, y: ty, width: tableW, height: tableH)
-        ctx.setFillColor(UIColor(red: 0.05, green: 0.34, blue: 0.22, alpha: 1).cgColor)
-        ctx.fill(tableRect)
+        if isReceivingBroadcast, let liveImg = latestPreviewImage {
+            // Draw the REAL live StarMaker billiard table image right inside PiP!
+            ctx.saveGState()
+            ctx.translateBy(x: tx, y: ty + tableH)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(liveImg, in: CGRect(x: 0, y: 0, width: tableW, height: tableH))
+            ctx.restoreGState()
+        } else {
+            ctx.setFillColor(UIColor(red: 0.05, green: 0.34, blue: 0.22, alpha: 1).cgColor)
+            ctx.fill(tableRect)
 
-        ctx.setStrokeColor(UIColor(red: 0.5, green: 0.95, blue: 0.72, alpha: 0.55).cgColor)
+            let ballRadius = max(Float(tableW) * 0.036, 5.0)
+            let pocketR = CGFloat(ballRadius) * 1.45
+            let pocketPts: [CGPoint] = [
+                CGPoint(x: tx, y: ty), CGPoint(x: tx + tableW, y: ty),
+                CGPoint(x: tx, y: ty + tableH), CGPoint(x: tx + tableW, y: ty + tableH),
+                CGPoint(x: tx, y: ty + tableH * 0.5), CGPoint(x: tx + tableW, y: ty + tableH * 0.5)
+            ]
+            ctx.setFillColor(UIColor.black.withAlphaComponent(0.85).cgColor)
+            for p in pocketPts {
+                ctx.fillEllipse(in: CGRect(x: p.x - pocketR, y: p.y - pocketR, width: pocketR * 2, height: pocketR * 2))
+            }
+        }
+
+        ctx.setStrokeColor(UIColor(red: 0.5, green: 0.95, blue: 0.72, alpha: 0.65).cgColor)
         ctx.setLineWidth(1.5)
         ctx.stroke(tableRect)
 
         let ballRadius = max(Float(tableW) * 0.036, 5.0)
-        let pocketR = CGFloat(ballRadius) * 1.45
-        let pocketPts: [CGPoint] = [
-            CGPoint(x: tx, y: ty), CGPoint(x: tx + tableW, y: ty),
-            CGPoint(x: tx, y: ty + tableH), CGPoint(x: tx + tableW, y: ty + tableH),
-            CGPoint(x: tx, y: ty + tableH * 0.5), CGPoint(x: tx + tableW, y: ty + tableH * 0.5)
-        ]
-        ctx.setFillColor(UIColor.black.withAlphaComponent(0.85).cgColor)
-        for p in pocketPts {
-            ctx.fillEllipse(in: CGRect(x: p.x - pocketR, y: p.y - pocketR, width: pocketR * 2, height: pocketR * 2))
-        }
 
         let profile = CushionProfile(
             stopAtPockets: settings.stopAtPocketMouth,
