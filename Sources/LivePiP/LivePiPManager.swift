@@ -43,8 +43,8 @@ public final class LivePiPManager: NSObject, ObservableObject {
     private var pixelBufferPool: CVPixelBufferPool?
     private var timebase: CMTimebase?
 
-    private let frameW = 360
-    private let frameH = 640
+    private let frameW = 440
+    private let frameH = 300
     private var latestAim = LiveDetectedAim(isBroadcasting: false)
     private var latestPreviewImage: CGImage?
     private var settingsProvider: (() -> AimPersistedSettings)?
@@ -346,9 +346,9 @@ public final class LivePiPManager: NSObject, ObservableObject {
         ctx.setFillColor(UIColor(red: 0.05, green: 0.08, blue: 0.11, alpha: 1).cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
 
-        let padX: CGFloat = 24
-        let padTop: CGFloat = 44
-        let padBot: CGFloat = 24
+        let padX: CGFloat = 12
+        let padTop: CGFloat = 28
+        let padBot: CGFloat = 10
         let availW = w - padX * 2
         let availH = h - padTop - padBot
         let aspect = CGFloat(max(0.35, min(0.85, latestAim.tableAspect)))
@@ -416,26 +416,51 @@ public final class LivePiPManager: NSObject, ObservableObject {
 
         let isFresh = isReceivingBroadcast && !latestAim.rays.isEmpty
         if isFresh {
-            let strokeW = CGFloat(settings.pathStrokePt.clamped(to: 1.5...6.0))
-            for (rayIndex, ray) in latestAim.rays.enumerated() {
-                let start = V2(
-                    board.left + ray.origin.x * board.width,
-                    board.top + ray.origin.y * board.height
+            let strokeW = CGFloat(settings.pathStrokePt.clamped(to: 1.5...5.0))
+            let primaryRay = latestAim.rays[0]
+            let start = V2(
+                board.left + primaryRay.origin.x * board.width,
+                board.top + primaryRay.origin.y * board.height
+            )
+            let path = AdvancedBankMath.trace(
+                start: start,
+                direction: primaryRay.direction,
+                table: board,
+                radius: ballRadius,
+                maxBounces: settings.maxBounces,
+                profile: profile
+            )
+            drawPath(ctx: ctx, pts: path.points, strokeW: strokeW, primary: true, multiColor: settings.multiColorPath)
+            if settings.showBounceGhosts {
+                drawGhosts(ctx: ctx, pts: path.bouncePoints, r: CGFloat(ballRadius), color: UIColor.cyan)
+            }
+            if settings.showEndGhost, let last = path.points.last, path.points.count >= 2 {
+                drawGhosts(ctx: ctx, pts: [last], r: CGFloat(ballRadius), color: UIColor.yellow)
+            }
+
+            if latestAim.rays.count >= 2 {
+                let secRay = latestAim.rays[1]
+                let secStart = V2(
+                    board.left + secRay.origin.x * board.width,
+                    board.top + secRay.origin.y * board.height
                 )
-                let path = AdvancedBankMath.trace(
-                    start: start,
-                    direction: ray.direction,
+                let secPath = AdvancedBankMath.trace(
+                    start: secStart,
+                    direction: secRay.direction,
                     table: board,
                     radius: ballRadius,
-                    maxBounces: settings.maxBounces,
+                    maxBounces: 0,
                     profile: profile
                 )
-                drawPath(ctx: ctx, pts: path.points, strokeW: strokeW, primary: rayIndex == 0, multiColor: settings.multiColorPath)
-                if settings.showBounceGhosts {
-                    drawGhosts(ctx: ctx, pts: path.bouncePoints, r: CGFloat(ballRadius), color: UIColor.cyan)
-                }
-                if settings.showEndGhost, let last = path.points.last, path.points.count >= 2 {
-                    drawGhosts(ctx: ctx, pts: [last], r: CGFloat(ballRadius), color: UIColor.yellow)
+                if secPath.points.count >= 2 {
+                    ctx.saveGState()
+                    ctx.setStrokeColor(UIColor.white.withAlphaComponent(0.35).cgColor)
+                    ctx.setLineWidth(1.2)
+                    ctx.setLineDash(phase: 0, lengths: [4, 4])
+                    ctx.move(to: CGPoint(x: CGFloat(secPath.points[0].x), y: CGFloat(secPath.points[0].y)))
+                    ctx.addLine(to: CGPoint(x: CGFloat(secPath.points[1].x), y: CGFloat(secPath.points[1].y)))
+                    ctx.strokePath()
+                    ctx.restoreGState()
                 }
             }
 
@@ -444,7 +469,7 @@ public final class LivePiPManager: NSObject, ObservableObject {
                 let jy = CGFloat(board.top + j.y * board.height)
                 let jr = CGFloat(ballRadius)
                 ctx.setStrokeColor(UIColor.white.cgColor)
-                ctx.setLineWidth(2.2)
+                ctx.setLineWidth(1.8)
                 ctx.strokeEllipse(in: CGRect(x: jx - jr, y: jy - jr, width: jr * 2, height: jr * 2))
             }
         }
@@ -452,12 +477,12 @@ public final class LivePiPManager: NSObject, ObservableObject {
         let statusColor: UIColor = isFresh ? UIColor(red: 0.18, green: 0.90, blue: 0.55, alpha: 1)
             : (isReceivingBroadcast ? UIColor.orange : UIColor.systemRed)
         ctx.setFillColor(statusColor.cgColor)
-        ctx.fillEllipse(in: CGRect(x: 18, y: 14, width: 12, height: 12))
+        ctx.fillEllipse(in: CGRect(x: 12, y: 8, width: 10, height: 10))
 
         let statusText = isFresh
-            ? "LIVE • \(latestAim.rays.count) TIA • \(settings.maxBounces) BĂNG"
+            ? "LIVE • TIA CHÍNH • \(settings.maxBounces) BĂNG"
             : (isReceivingBroadcast ? "ĐÃ KẾT NỐI • CHỜ TIA..." : "BẤM NÚT PHÁT (●) TRƯỚC")
-        drawLabel(ctx: ctx, text: statusText, x: 38, y: 11)
+        drawLabel(ctx: ctx, text: statusText, x: 28, y: 5)
     }
 
     private func drawPath(ctx: CGContext, pts: [V2], strokeW: CGFloat, primary: Bool, multiColor: Bool) {
