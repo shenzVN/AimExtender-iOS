@@ -3,6 +3,7 @@ import SwiftUI
 public struct FloatingMenuView: View {
     @ObservedObject var vm: AimViewModel
     @ObservedObject var pipManager: LivePiPManager
+    @StateObject private var updater = GitHubUpdateChecker()
 
     @State private var dragStartOrigin: CGPoint?
     @State private var isDraggingMenu = false
@@ -290,6 +291,21 @@ public struct FloatingMenuView: View {
                     vm.saveImmediate()
                     vm.showToast("Đã lưu toàn bộ cài đặt")
                 }
+
+                sectionTitle("CẬP NHẬT TỰ ĐỘNG (SIDESTORE)")
+                HStack(spacing: 4) {
+                    menuButton(updater.isChecking ? "ĐANG KIỂM TRA..." : "KIỂM TRA BẢN MỚI", active: updater.hasUpdate) {
+                        updater.checkForUpdates(silent: false) { msg in
+                            vm.showToast(msg)
+                        }
+                    }
+                    menuButton("MỞ SIDESTORE") {
+                        updater.openSideStoreOrCopySource { msg in
+                            vm.showToast(msg)
+                        }
+                    }
+                }
+                caption("Phiên bản: \(updater.currentVersionLabel)")
             }
             .padding(.vertical, 2)
         }
