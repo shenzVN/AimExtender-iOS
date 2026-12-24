@@ -4,22 +4,58 @@ import Network
 #endif
 
 /// Shared constants & IPC between Main App and ReplayKit Broadcast Extension.
-/// Uses BOTH localhost TCP (127.0.0.1:49152 — works 100% on free Apple IDs / Sideloadly without App Groups!)
-/// and App Group file fallback.
+/// Dual-transport:
+/// 1) Localhost TCP (127.0.0.1:49152) with buffered chunk reader & compact JPEG frames (~5 KB/frame)
+/// 2) App Group container file fallback (live_detected_aim.json + live_preview.jpg)
 public enum LiveAimIPC {
     public static let defaultAppGroup = "group.vn.aimextender.ios"
     public static let settingsKey = "vn.aimextender.ios.settings.v19"
     public static let liveFrameFileName = "live_detected_aim.json"
+    public static let livePreviewFileName = "live_preview.jpg"
     public static let darwinNotificationName = "vn.aimextender.ios.liveFrameReady" as CFString
     public static let localPort: UInt16 = 49152
+    public static let packetMagic: UInt32 = 0x4149_4D31 // "AIM1"
+
+    /// Discover the exact embedded Broadcast Extension bundle ID at runtime
+    /// (works even when SideStore or Sideloadly appends a Team ID suffix).
+    public static func broadcastExtensionBundleID() -> String? {
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let items = try? FileManager.default.contentsOfDirectory(
+               at: plugInsURL,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           ) {
+            for item in items where item.pathExtension == "appex" {
+                if let extBundle = Bundle(url: item),
+                   let extID = extBundle.bundleIdentifier,
+                   !extID.isEmpty {
+                    return extID
+                }
+            }
+        }
+        if let bundleID = Bundle.main.bundleIdentifier {
+            return "\(bundleID).broadcast"
+        }
+        return nil
+    }
 
     public static var appGroupID: String {
         var candidates: [String] = []
         if let bundleID = Bundle.main.bundleIdentifier {
-            let mainID = bundleID.hasSuffix(".broadcast")
-                ? String(bundleID.dropLast(".broadcast".count))
-                : bundleID
+            let mainID: String
+            if bundleID.hasSuffix(".broadcast") {
+                mainID = String(bundleID.dropLast(".broadcast".count))
+            } else if bundleID.contains(".broadcast.") {
+                mainID = bundleID.replacingOccurrences(of: ".broadcast.", with: ".")
+            } else {
+                mainID = bundleID
+            }
             candidates.append("group.\(mainID)")
+            let parts = mainID.split(separator: ".")
+            if parts.count >= 4 {
+                let team = parts.last!
+                candidates.append("group.vn.aimextender.ios.\(team)")
+            }
         }
         if let id = Bundle.main.object(forInfoDictionaryKey: "AimAppGroupID") as? String, !id.isEmpty {
             candidates.append(id)
@@ -44,7 +80,16 @@ public enum LiveAimIPC {
             .appendingPathComponent(liveFrameFileName)
     }
 
-    public static func writeLiveAim(_ payload: LiveDetectedAim) {
+    public static var livePreviewURL: URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: appGroupID)?
+            .appendingPathComponent(livePreviewFileName)
+    }
+
+    public static func writeLiveAim(_ payload: LiveDetectedAim, previewJPEG: Data? = nil) {
+        if let img = previewJPEG, let imgURL = livePreviewURL {
+            try? img.write(to: imgURL, options: .atomic)
+        }
         guard let url = liveFrameURL,
               let data = try? JSONEncoder().encode(payload) else { return }
         try? data.write(to: url, options: .atomic)
@@ -57,26 +102,29 @@ public enum LiveAimIPC {
         )
     }
 
-    public static func readLiveAim() -> LiveDetectedAim? {
+    public static func readLiveAim() -> (aim: LiveDetectedAim, previewJPEG: Data?)? {
         guard let url = liveFrameURL,
               let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(LiveDetectedAim.self, from: data) else {
             return nil
         }
-        return decoded
+        let img = livePreviewURL.flatMap { try? Data(contentsOf: $0) }
+        return (decoded, img)
     }
 
-    /// Encode a wire packet: [4-byte BE jsonLen][jsonBytes][4-byte BE bgraLen][bgraBytes]
-    public static func packFrame(aim: LiveDetectedAim, previewBGRA: Data?) -> Data? {
+    /// Wire packet: [4B BE magic][4B BE jsonLen][json][4B BE imgLen][jpegBytes]
+    public static func packFrame(aim: LiveDetectedAim, previewJPEG: Data?) -> Data? {
         guard let json = try? JSONEncoder().encode(aim) else { return nil }
-        let bgra = previewBGRA ?? Data()
-        var packet = Data(capacity: 8 + json.count + bgra.count)
+        let img = previewJPEG ?? Data()
+        var packet = Data(capacity: 12 + json.count + img.count)
+        var magic = packetMagic.bigEndian
         var jLen = UInt32(json.count).bigEndian
-        var bLen = UInt32(bgra.count).bigEndian
+        var iLen = UInt32(img.count).bigEndian
+        withUnsafeBytes(of: &magic) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: &jLen) { packet.append(contentsOf: $0) }
         packet.append(json)
-        withUnsafeBytes(of: &bLen) { packet.append(contentsOf: $0) }
-        packet.append(bgra)
+        withUnsafeBytes(of: &iLen) { packet.append(contentsOf: $0) }
+        packet.append(img)
         return packet
     }
 }
@@ -130,6 +178,7 @@ public final class LocalFrameSender {
     private let queue = DispatchQueue(label: "vn.aimextender.local.sender")
     private var isReady = false
     private var isSending = false
+    private var lastConnectAttempt: CFAbsoluteTime = 0
 
     public init() {}
 
@@ -148,12 +197,15 @@ public final class LocalFrameSender {
         }
     }
 
-    public func send(aim: LiveDetectedAim, previewBGRA: Data?) {
-        guard let packet = LiveAimIPC.packFrame(aim: aim, previewBGRA: previewBGRA) else { return }
+    public func send(aim: LiveDetectedAim, previewJPEG: Data?) {
+        guard let packet = LiveAimIPC.packFrame(aim: aim, previewJPEG: previewJPEG) else { return }
         queue.async { [weak self] in
             guard let self = self else { return }
             if self.connection == nil {
-                self.openConnectionLocked()
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - self.lastConnectAttempt > 0.6 {
+                    self.openConnectionLocked()
+                }
                 return
             }
             guard self.isReady, !self.isSending else { return }
@@ -171,7 +223,10 @@ public final class LocalFrameSender {
     }
 
     private func openConnectionLocked() {
+        lastConnectAttempt = CFAbsoluteTimeGetCurrent()
         connection?.cancel()
+        isReady = false
+        isSending = false
         guard let port = NWEndpoint.Port(rawValue: LiveAimIPC.localPort) else { return }
         let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: port, using: .tcp)
         conn.stateUpdateHandler = { [weak self] state in
@@ -192,93 +247,130 @@ public final class LocalFrameSender {
     }
 }
 
-/// Lightweight localhost TCP receiver used inside Main App's LivePiPManager.
+/// Lightweight buffered localhost TCP receiver used inside Main App's LivePiPManager.
 public final class LocalFrameReceiver {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "vn.aimextender.local.receiver")
+    private var activeConnections: [ObjectIdentifier: ConnectionState] = [:]
     public var onFrameReceived: ((LiveDetectedAim, Data?) -> Void)?
+
+    private final class ConnectionState {
+        let connection: NWConnection
+        var buffer = Data()
+        init(connection: NWConnection) {
+            self.connection = connection
+        }
+    }
 
     public init() {}
 
-    public func start() {
+    public func ensureRunning() {
         queue.async { [weak self] in
             guard let self = self, self.listener == nil else { return }
-            guard let port = NWEndpoint.Port(rawValue: LiveAimIPC.localPort) else { return }
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            guard let listener = try? NWListener(using: params, on: port) else { return }
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.handle(connection: conn)
-            }
-            listener.stateUpdateHandler = { [weak self] state in
-                if case .failed = state {
-                    self?.listener?.cancel()
-                    self?.listener = nil
-                }
-            }
-            self.listener = listener
-            listener.start(queue: self.queue)
+            self.startLocked()
         }
+    }
+
+    public func start() {
+        ensureRunning()
     }
 
     public func stop() {
         queue.async { [weak self] in
             self?.listener?.cancel()
             self?.listener = nil
+            self?.activeConnections.values.forEach { $0.connection.cancel() }
+            self?.activeConnections.removeAll()
         }
+    }
+
+    private func startLocked() {
+        guard let port = NWEndpoint.Port(rawValue: LiveAimIPC.localPort) else { return }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        guard let listener = try? NWListener(using: params, on: port) else { return }
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.handle(connection: conn)
+        }
+        listener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.listener = nil
+            default:
+                break
+            }
+        }
+        self.listener = listener
+        listener.start(queue: self.queue)
     }
 
     private func handle(connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        let state = ConnectionState(connection: connection)
+        activeConnections[id] = state
         connection.start(queue: queue)
-        readNextPacket(on: connection)
+        receiveChunk(for: id)
     }
 
-    private func readNextPacket(on connection: NWConnection) {
-        // Read 4-byte json length
-        connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { [weak self] data, _, isComplete, error in
-            guard let self = self, error == nil, let d = data, d.count == 4 else {
-                connection.cancel()
+    private func receiveChunk(for id: ObjectIdentifier) {
+        guard let state = activeConnections[id] else { return }
+        state.connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+            guard let self = self, let st = self.activeConnections[id] else { return }
+            if let chunk = data, !chunk.isEmpty {
+                st.buffer.append(chunk)
+                self.drainBuffer(st)
+            }
+            if error != nil || isComplete {
+                st.connection.cancel()
+                self.activeConnections.removeValue(forKey: id)
                 return
             }
-            let jsonLen = Int(d.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
+            self.receiveChunk(for: id)
+        }
+    }
+
+    private func drainBuffer(_ st: ConnectionState) {
+        while true {
+            guard st.buffer.count >= 12 else { return }
+            let magic = readUInt32BE(st.buffer, offset: 0)
+            if magic != LiveAimIPC.packetMagic {
+                st.buffer.removeAll(keepingCapacity: true)
+                return
+            }
+            let jsonLen = Int(readUInt32BE(st.buffer, offset: 4))
             guard jsonLen > 0, jsonLen < 65536 else {
-                connection.cancel()
+                st.buffer.removeAll(keepingCapacity: true)
                 return
             }
-            connection.receive(minimumIncompleteLength: jsonLen, maximumLength: jsonLen) { jsonData, _, _, err2 in
-                guard err2 == nil, let jd = jsonData, jd.count == jsonLen,
-                      let aim = try? JSONDecoder().decode(LiveDetectedAim.self, from: jd) else {
-                    connection.cancel()
-                    return
-                }
-                connection.receive(minimumIncompleteLength: 4, maximumLength: 4) { bLenData, _, _, err3 in
-                    guard err3 == nil, let bd = bLenData, bd.count == 4 else {
-                        connection.cancel()
-                        return
-                    }
-                    let bgraLen = Int(bd.withUnsafeBytes { $0.load(as: UInt32.self).bigEndian })
-                    guard bgraLen >= 0, bgraLen < 512_000 else {
-                        connection.cancel()
-                        return
-                    }
-                    if bgraLen == 0 {
-                        DispatchQueue.main.async { self.onFrameReceived?(aim, nil) }
-                        if !isComplete { self.readNextPacket(on: connection) }
-                        return
-                    }
-                    connection.receive(minimumIncompleteLength: bgraLen, maximumLength: bgraLen) { imgData, _, _, err4 in
-                        guard err4 == nil, let idata = imgData, idata.count == bgraLen else {
-                            connection.cancel()
-                            return
-                        }
-                        DispatchQueue.main.async {
-                            self.onFrameReceived?(aim, idata)
-                        }
-                        self.readNextPacket(on: connection)
-                    }
+            guard st.buffer.count >= 8 + jsonLen + 4 else { return }
+            let imgLen = Int(readUInt32BE(st.buffer, offset: 8 + jsonLen))
+            guard imgLen >= 0, imgLen < 256_000 else {
+                st.buffer.removeAll(keepingCapacity: true)
+                return
+            }
+            let totalLen = 12 + jsonLen + imgLen
+            guard st.buffer.count >= totalLen else { return }
+
+            let jsonSlice = st.buffer.subdata(in: 8..<(8 + jsonLen))
+            let imgSlice: Data? = imgLen > 0
+                ? st.buffer.subdata(in: (12 + jsonLen)..<totalLen)
+                : nil
+            st.buffer.removeSubrange(0..<totalLen)
+
+            if let aim = try? JSONDecoder().decode(LiveDetectedAim.self, from: jsonSlice) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onFrameReceived?(aim, imgSlice)
                 }
             }
         }
+    }
+
+    private func readUInt32BE(_ data: Data, offset: Int) -> UInt32 {
+        let b0 = UInt32(data[data.startIndex + offset]) << 24
+        let b1 = UInt32(data[data.startIndex + offset + 1]) << 16
+        let b2 = UInt32(data[data.startIndex + offset + 2]) << 8
+        let b3 = UInt32(data[data.startIndex + offset + 3])
+        return b0 | b1 | b2 | b3
     }
 }
 #endif
